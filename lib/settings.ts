@@ -43,6 +43,29 @@ export interface Settings {
   // (see `migrateSettings`). Prevents re-seeding on every subsequent read,
   // which would otherwise resurrect a built-in command the user deleted.
   commandsSeeded: boolean
+  // Per-request AI timeout in seconds (1–60). Undefined means use
+  // `DEFAULT_TIMEOUT_SECONDS` (5s).
+  timeout?: number
+}
+
+export const DEFAULT_TIMEOUT_SECONDS = 5
+export const MIN_TIMEOUT_SECONDS = 1
+export const MAX_TIMEOUT_SECONDS = 60
+
+function normalizeTimeout(timeout: unknown): number | undefined {
+  if (
+    typeof timeout !== 'number' ||
+    !Number.isFinite(timeout) ||
+    timeout <= 0
+  ) {
+    return undefined
+  }
+  return Math.min(MAX_TIMEOUT_SECONDS, Math.max(MIN_TIMEOUT_SECONDS, timeout))
+}
+
+export function resolveTimeoutMs(timeout?: number): number {
+  const seconds = normalizeTimeout(timeout) ?? DEFAULT_TIMEOUT_SECONDS
+  return Math.round(seconds * 1000)
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -153,11 +176,20 @@ export function deepMergeSettingsPatch(
           },
         } as ProviderSettings)
       : undefined
-  return {
+  const merged: Partial<Settings> = {
     ...base,
     ...patch,
     ...(provider ? { provider } : {}),
   }
+  if ('timeout' in merged) {
+    const normalized = normalizeTimeout(merged.timeout)
+    if (normalized === undefined) {
+      delete merged.timeout
+    } else {
+      merged.timeout = normalized
+    }
+  }
+  return merged
 }
 
 export function mergeSettings(raw: Partial<Settings> | undefined): Settings {

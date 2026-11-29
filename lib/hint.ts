@@ -103,13 +103,10 @@ function positionHint(hint: HTMLElement, element: HTMLElement): void {
 }
 
 /**
- * Shows a small, self-dismissing error hint anchored near the caret inside
- * `element`. Deliberately not an alert() — those block the page and are
- * jarring for something that fires on every failed AI call.
+ * Immediately removes the currently shown hint (if any) and clears its
+ * pending auto-hide / fade-out timers. Safe to call when no hint is active.
  */
-export function showHint(element: HTMLElement, message: string): void {
-  // Never stack: drop whatever hint (and its pending timers) is currently
-  // showing before creating a new one.
+export function hideHint(): void {
   document.getElementById(HINT_ID)?.remove()
   if (hideTimer !== null) {
     clearTimeout(hideTimer)
@@ -119,11 +116,24 @@ export function showHint(element: HTMLElement, message: string): void {
     clearTimeout(fadeOutTimer)
     fadeOutTimer = null
   }
+}
+
+/**
+ * Shows a small, self-dismissing error hint anchored near the caret inside
+ * `element`. Deliberately not an alert() — those block the page and are
+ * jarring for something that fires on every failed AI call.
+ */
+export function showHint(element: HTMLElement, message: string): void {
+  // Never stack: drop whatever hint (and its pending timers) is currently
+  // showing before creating a new one.
+  hideHint()
 
   ensureStyles()
 
   const hint = document.createElement('div')
   hint.id = HINT_ID
+  hint.setAttribute('role', 'status')
+  hint.setAttribute('aria-live', 'polite')
   hint.textContent = message
   document.body.appendChild(hint)
 

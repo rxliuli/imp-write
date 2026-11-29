@@ -3,15 +3,22 @@ import { defineExtensionMessaging } from '@webext-core/messaging'
 export interface RunCommandInput {
   prompt: string // the selected command's template, {{text}} not yet substituted
   text: string
+  requestId?: string
 }
+
+export type RunCommandFailureReason = 'timeout' | 'aborted' | 'error'
 
 export type RunCommandResult =
   | { ok: true; text: string }
-  | { ok: false; error: string }
+  | { ok: false; error: string; reason?: RunCommandFailureReason }
 
 interface ProtocolMap {
   // content => background
   runCommand(input: RunCommandInput): Promise<RunCommandResult>
+
+  // content => background: aborts an in-flight `runCommand` identified by its
+  // `requestId` (e.g. when the user cancels with Escape or edits the field).
+  cancelCommand(requestId: string): Promise<void>
 
   // connect content script => background
   impConnect(code: string): Promise<{ ok: boolean; error?: string }>

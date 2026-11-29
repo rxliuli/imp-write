@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ChevronDown, Eye, EyeOff } from 'lucide-react'
 import { toast } from 'sonner'
 import { browser } from 'wxt/browser'
@@ -20,7 +20,14 @@ import { Label } from '@/components/ui/label'
 import { cn } from '@/lib/utils'
 import { IMP_CONNECT_URL } from '@/lib/imp'
 import { messager } from '@/lib/message'
-import type { ByokProvider, ProviderSettings, Settings } from '@/lib/settings'
+import {
+  DEFAULT_TIMEOUT_SECONDS,
+  MAX_TIMEOUT_SECONDS,
+  MIN_TIMEOUT_SECONDS,
+  type ByokProvider,
+  type ProviderSettings,
+  type Settings,
+} from '@/lib/settings'
 
 export function ProviderSection({
   settings,
@@ -44,6 +51,10 @@ export function ProviderSection({
   const [baseUrlDraft, setBaseUrlDraft] = useState(provider.byok.baseUrl)
   const [modelDraft, setModelDraft] = useState(provider.byok.model)
   const [apiKeyDraft, setApiKeyDraft] = useState(provider.byok.apiKey)
+  const [timeoutDraft, setTimeoutDraft] = useState(() =>
+    settings.timeout !== undefined ? String(settings.timeout) : '',
+  )
+  const timeoutFocusedRef = useRef(false)
   const [apiKeyVisible, setApiKeyVisible] = useState(false)
   const [testing, setTesting] = useState(false)
 
@@ -86,6 +97,12 @@ export function ProviderSection({
   useEffect(() => {
     setApiKeyDraft(provider.byok.apiKey)
   }, [provider.byok.apiKey])
+  useEffect(() => {
+    if (timeoutFocusedRef.current) return
+    setTimeoutDraft(
+      settings.timeout !== undefined ? String(settings.timeout) : '',
+    )
+  }, [settings.timeout])
 
   function updateProvider(patch: Partial<ProviderSettings>) {
     update({ provider: { ...provider, ...patch } })
@@ -268,6 +285,74 @@ export function ProviderSection({
             </div>
           </CollapsibleContent>
         </Collapsible>
+
+        <div className="space-y-1.5 border-t pt-4">
+          <Label htmlFor="timeout">Timeout (seconds)</Label>
+          <Input
+            id="timeout"
+            type="number"
+            min={MIN_TIMEOUT_SECONDS}
+            max={MAX_TIMEOUT_SECONDS}
+            step={1}
+            placeholder={String(DEFAULT_TIMEOUT_SECONDS)}
+            value={timeoutDraft}
+            onFocus={() => {
+              timeoutFocusedRef.current = true
+            }}
+            onChange={(e) => {
+              if (e.target.validity.badInput) return
+              const raw = e.target.value
+              setTimeoutDraft(raw)
+              if (raw === '') {
+                update({ timeout: undefined })
+                return
+              }
+              const parsed = Number(raw)
+              if (!Number.isFinite(parsed) || parsed <= 0) return
+              const clamped = Math.min(
+                MAX_TIMEOUT_SECONDS,
+                Math.max(MIN_TIMEOUT_SECONDS, Math.round(parsed)),
+              )
+              update({ timeout: clamped })
+            }}
+            onBlur={(e) => {
+              timeoutFocusedRef.current = false
+              const committed =
+                settings.timeout !== undefined ? String(settings.timeout) : ''
+              if (e.currentTarget.validity.badInput) {
+                e.currentTarget.value = committed
+                setTimeoutDraft(committed)
+                return
+              }
+              const trimmed = timeoutDraft.trim()
+              if (trimmed === '') {
+                setTimeoutDraft('')
+                if (settings.timeout !== undefined) {
+                  update({ timeout: undefined })
+                }
+                return
+              }
+              const parsed = Number(trimmed)
+              if (!Number.isFinite(parsed) || parsed <= 0) {
+                setTimeoutDraft(committed)
+                return
+              }
+              const clamped = Math.min(
+                MAX_TIMEOUT_SECONDS,
+                Math.max(MIN_TIMEOUT_SECONDS, Math.round(parsed)),
+              )
+              setTimeoutDraft(String(clamped))
+              if (clamped !== settings.timeout) {
+                update({ timeout: clamped })
+              }
+            }}
+          />
+          <p className="text-xs text-muted-foreground">
+            Abort AI requests if they take longer than this (
+            {MIN_TIMEOUT_SECONDS}–{MAX_TIMEOUT_SECONDS}s, default{' '}
+            {DEFAULT_TIMEOUT_SECONDS}s).
+          </p>
+        </div>
       </CardContent>
     </Card>
   )

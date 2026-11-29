@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { showHint } from './hint'
+import { hideHint, showHint } from './hint'
 
 const HINT_ID = 'imp-write-hint'
 
@@ -9,10 +9,10 @@ function getHint(): HTMLElement | null {
 
 describe('showHint', () => {
   afterEach(() => {
-    getHint()?.remove()
+    hideHint()
   })
 
-  it('renders the hint element with the given message', () => {
+  it('renders the hint element with the given message and live-region semantics', () => {
     const input = document.createElement('input')
     document.body.append(input)
 
@@ -21,6 +21,8 @@ describe('showHint', () => {
     const hint = getHint()
     expect(hint).not.toBeNull()
     expect(hint!.textContent).toBe('Something went wrong')
+    expect(hint!.getAttribute('role')).toBe('status')
+    expect(hint!.getAttribute('aria-live')).toBe('polite')
 
     input.remove()
   })
@@ -85,6 +87,21 @@ describe('showHint', () => {
     const hints = document.querySelectorAll(`#${HINT_ID}`)
     expect(hints.length).toBe(1)
     expect(getHint()!.textContent).toBe('second error')
+
+    input.remove()
+  })
+
+  it('hideHint immediately removes an active hint and is safe to call when none exists', () => {
+    expect(() => hideHint()).not.toThrow()
+
+    const input = document.createElement('input')
+    document.body.append(input)
+
+    showHint(input, 'Request timed out')
+    expect(getHint()).not.toBeNull()
+
+    hideHint()
+    expect(getHint()).toBeNull()
 
     input.remove()
   })

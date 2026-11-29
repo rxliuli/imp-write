@@ -6,6 +6,26 @@ import type { ProviderSettings } from './settings'
 // they're the SDK's single source of truth for error shape + user-facing copy.
 export { ApiError, humanizeError }
 
+export interface RunPromptOptions {
+  fetchFn?: typeof fetch
+  signal?: AbortSignal
+}
+
+export function withAbortSignal(
+  baseFetch: typeof fetch,
+  signal?: AbortSignal,
+): typeof fetch {
+  if (!signal) return baseFetch
+  return ((url, init) =>
+    baseFetch(url, {
+      ...init,
+      signal:
+        init?.signal && signal
+          ? AbortSignal.any([init.signal, signal])
+          : (signal ?? init?.signal),
+    })) as typeof fetch
+}
+
 /**
  * BYOK path: a plain OpenAI-compatible call to the user's own endpoint. The
  * SDK only covers the Imp Credits metered API (`/rewrite`); BYOK is not Imp
@@ -17,6 +37,7 @@ async function chatCompletion(
   model: string,
   prompt: string,
   fetchFn: typeof fetch,
+  signal?: AbortSignal,
 ): Promise<string> {
   // Users commonly paste a base URL with a trailing slash (e.g.
   // `https://api.example.com/v1/`); without stripping it, the request path
@@ -38,6 +59,7 @@ async function chatCompletion(
     method: 'POST',
     headers,
     body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
   })
 
   if (!res.ok) {
@@ -63,8 +85,18 @@ async function chatCompletion(
 export async function runPrompt(
   provider: ProviderSettings,
   finalPrompt: string,
-  fetchFn: typeof fetch = fetch,
+  fetchOrOptions: typeof fetch | RunPromptOptions = fetch,
+  signalArg?: AbortSignal,
 ): Promise<string> {
+  const fetchFn =
+    typeof fetchOrOptions === 'function'
+      ? fetchOrOptions
+      : (fetchOrOptions.fetchFn ?? fetch)
+  const signal =
+    typeof fetchOrOptions === 'function'
+      ? signalArg
+      : (fetchOrOptions.signal ?? signalArg)
+
   if (provider.mode === 'imp') {
     if (!provider.imp) {
       throw new ApiError('Connect your Imp account in the extension settings')
@@ -73,7 +105,7 @@ export async function runPrompt(
       baseUrl: provider.imp.baseUrl,
       apiKey: provider.imp.apiKey,
       prompt: finalPrompt,
-      fetchFn,
+      fetchFn: withAbortSignal(fetchFn, signal),
     })
     return text
   }
@@ -82,5 +114,5 @@ export async function runPrompt(
   if (!apiKey) {
     throw new ApiError('Add an API key in the extension settings')
   }
-  return chatCompletion(baseUrl, apiKey, model, finalPrompt, fetchFn)
+  return chatCompletion(baseUrl, apiKey, model, finalPrompt, fetchFn, signal)
 }

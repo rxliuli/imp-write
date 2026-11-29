@@ -5,9 +5,10 @@ import {
   isFreshTarget,
   showNoTargetToast,
 } from '@/lib/commandMenu'
+import { createCommandExecutor } from '@/lib/commandExecution'
 import { getSortedCommands, recordCommandUsed } from '@/lib/commandRecency'
 import { parseCommandTrigger, TRIGGER_PREFIX } from '@/lib/commands'
-import { showHint } from '@/lib/hint'
+import { hideHint, showHint } from '@/lib/hint'
 import { IdleTriggerDetector, type CandidateMatch } from '@/lib/IdleTriggerDetector'
 import { isInformativeInputEvent } from '@/lib/inputEvent'
 import { InputLoader } from '@/lib/loading'
@@ -18,7 +19,6 @@ import {
   getActiveElement,
   getEditSelection,
   isInputElement,
-  restoreSelectionSnapshot,
   type SelectionSnapshot,
 } from '@/lib/selection'
 import { DEFAULT_SETTINGS, getSettings, type Command, type Settings } from '@/lib/settings'
@@ -222,8 +222,39 @@ export default defineContentScript({
       },
     })
 
+    const commandExecutor = createCommandExecutor({
+      getTimeoutSeconds: () => settings.timeout,
+      isMenuOpen: () => commandMenu.isOpen,
+      sendRunCommand: async (input) =>
+        await messager.sendMessage('runCommand', input),
+      sendCancelCommand: async (requestId) => {
+        await messager.sendMessage('cancelCommand', requestId)
+      },
+      showLoader: (element) => {
+        loader ??= new InputLoader()
+        loader.show(element)
+      },
+      hideLoader: () => {
+        loader?.hide()
+      },
+      showHint,
+      hideHint,
+      onWriteSuccess: ({ element, command, originalText, writtenValue }) => {
+        lastWrittenValue.set(element, writtenValue)
+        undoRecord = { element, originalText }
+        // Bookkeeping only — this is the one execution path every trigger
+        // surface (idle pause, right-click menu, keyboard shortcut, both
+        // command-menu paths) shares, so recording here covers all of them
+        // at once. Fire-and-forget: a failed/slow recency write shouldn't
+        // hold up (or fail) a command that already succeeded.
+        recordCommandUsed(command.name).catch((err) => {
+          console.warn('[imp-write] failed to record command recency', err)
+        })
+      },
+    })
+
     function isBusy(): boolean {
-      return !!loader?.visible
+      return commandExecutor.isBusy() || !!loader?.visible
     }
 
     async function restoreUndo() {
@@ -303,82 +334,13 @@ export default defineContentScript({
       // selected once the AI call resolves. See `SelectionSnapshot`.
       selectionSnapshot: SelectionSnapshot | null = null,
     ) {
-      if (isBusy()) {
-        // Already mid-flight; ignore re-entrant triggers.
-        return
-      }
-
-      const selection = getEditSelection(element)
-      const originalText = selection.getInputValue()
-
-      loader ??= new InputLoader()
-      loader.show(element)
-      try {
-        const result = await messager.sendMessage('runCommand', {
-          prompt: command.prompt,
-          text,
-        })
-        if (!result.ok) {
-          showHint(element, result.error)
-          return
-        }
-        // Write back immediately — no waiting for the document to be
-        // focused. An earlier attempt gated this write on the document
-        // genuinely refocusing (to sidestep a backgrounded-tab quirk where
-        // execCommand/paste can append instead of replace — see
-        // `lib/selection.ts`), but that could leave the write stuck forever
-        // if the user never came back to this exact tab. Reverted; see
-        // PLAN.md §4's 2026-08-22 addendum. A backgrounded write may still
-        // append rather than replace as a known, accepted limitation — Esc
-        // reverts the whole field either way.
-        if (scope === 'selection') {
-          // The user may have moved the caret, changed the selection, or
-          // focused an entirely different editable element while the AI
-          // call was in flight (or during the wait above). Re-apply the
-          // exact selection captured at trigger time right before writing
-          // back; if that's no longer possible (element gone, range detached
-          // from a re-render, etc.) bail out hard rather than writing to
-          // whatever's selected now — that's how a stale write lands on the
-          // wrong element, or a collapsed selection silently escalates into
-          // a whole-field overwrite.
-          if (
-            !selectionSnapshot ||
-            !restoreSelectionSnapshot(element, selectionSnapshot)
-          ) {
-            showHint(element, 'Selection changed — nothing was replaced')
-            return
-          }
-        }
-        const written =
-          scope === 'selection'
-            ? await selection.replaceSelection(result.text)
-            : await selection.replaceInputValue(result.text)
-        if (!written) {
-          showHint(element, 'Failed to write the result back')
-          return
-        }
-        // Read back the actual (possibly normalized) value rather than
-        // `result.text` — contenteditable hosts can reshape what was
-        // written, and `isCandidate` compares against
-        // `selection.getInputValue()`, so the recorded value must match
-        // that same normalization or the anti-reentry guard silently fails.
-        lastWrittenValue.set(element, selection.getInputValue())
-        undoRecord = { element, originalText }
-        // Bookkeeping only — this is the one execution path every trigger
-        // surface (idle pause, right-click menu, keyboard shortcut, both
-        // command-menu paths) shares, so recording here covers all of them
-        // at once. Fire-and-forget: a failed/slow recency write shouldn't
-        // hold up (or fail) a command that already succeeded.
-        recordCommandUsed(command.name).catch((err) => {
-          console.warn('[imp-write] failed to record command recency', err)
-        })
-      } catch (err) {
-        const detail =
-          err instanceof Error && err.message ? `: ${err.message}` : ''
-        showHint(element, `Something went wrong${detail}`)
-      } finally {
-        loader.hide()
-      }
+      await commandExecutor.execute({
+        element,
+        command,
+        text,
+        scope,
+        selectionSnapshot,
+      })
     }
 
     async function triggerCommand(activeElement: HTMLElement) {
@@ -591,14 +553,16 @@ export default defineContentScript({
     document.addEventListener(
       'keydown',
       (e) => {
-        // The command menu (if open) owns Escape — see its own capture-
-        // phase keydown listener in `lib/commandMenu.ts`. This handler is
-        // registered earlier (at content-script init) than the menu's,
-        // which is only attached once `show()` runs, so without this guard
-        // it would run first in the capture phase and, when `undoRecord` is
-        // also set, consume the Esc via `stopImmediatePropagation()` below
-        // before the menu's own listener ever saw it — leaving the menu
-        // stuck open.
+        // Escape 3-way precedence:
+        // 1. Open CommandMenu dismisses first (do NOT cancel/undo). This
+        //    handler is registered earlier (at content-script init) than the
+        //    menu's own capture-phase listener, so without this guard it would
+        //    consume Escape via `stopImmediatePropagation()` below before the
+        //    menu ever saw it.
+        // 2. Else if a command is in-flight (`isBusy()`), let
+        //    `commandExecutor`'s capture-phase keydown listener cancel it
+        //    silently and consume Escape without triggering `undoRecord`.
+        // 3. Else fall through here to revert `undoRecord`.
         if (commandMenu.isOpen) return
         if (e.key !== 'Escape' || !undoRecord) return
         // Undo only responds to a bare Esc — a modified Esc (Ctrl/Alt/Meta/
@@ -608,8 +572,6 @@ export default defineContentScript({
         // CJK IME composition uses Esc to close the candidate window; don't
         // hijack that keystroke as an undo trigger.
         if (e.isComposing) return
-        // A request is still in flight: reverting now would just get
-        // clobbered when that request resolves and writes its result back.
         if (isBusy()) return
         const activeElement = getActiveElement()
         if (activeElement !== undoRecord.element) return

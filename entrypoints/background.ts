@@ -1,8 +1,9 @@
 import { checkConnection, exchangeCode } from '@rxliuli/imp-credits-sdk'
-import { humanizeError, runPrompt } from '@/lib/ai-client'
-import { applyTemplate, TRIGGER_PREFIX } from '@/lib/commands'
+import { humanizeError } from '@/lib/ai-client'
+import { createCommandRunner } from '@/lib/commandRunner'
+import { TRIGGER_PREFIX } from '@/lib/commands'
 import { IMP_ORIGIN } from '@/lib/imp'
-import { messager, type RunCommandResult } from '@/lib/message'
+import { messager } from '@/lib/message'
 import { getSettings, saveSettings } from '@/lib/settings'
 
 const MENU_PARENT_ID = 'imp-write'
@@ -152,41 +153,22 @@ export default defineBackground(() => {
     await browser.runtime.openOptionsPage()
   })
 
+  const commandRunner = createCommandRunner()
+
   // AI requests run here (not in the content script) so keys never enter the
   // page world and page CSPs can't block the request.
-  messager.onMessage('runCommand', async (message): Promise<RunCommandResult> => {
-    const settings = await getSettings()
-    try {
-      const finalPrompt = applyTemplate(message.data.prompt, message.data.text)
-      const text = await runPrompt(settings.provider, finalPrompt)
-      return { ok: true, text }
-    } catch (err) {
-      // Log only the message — never the request itself (it carries the
-      // Authorization header / api key).
-      console.error(
-        '[imp-write] runCommand failed:',
-        err instanceof Error ? err.message : err,
-      )
-      return { ok: false, error: humanizeError(err, settings.provider.mode) }
-    }
+  messager.onMessage('runCommand', (message) =>
+    commandRunner.runCommand(message.data),
+  )
+
+  messager.onMessage('cancelCommand', async (message) => {
+    commandRunner.cancelCommand(message.data)
   })
 
   // Lets the options page's "Test connection" button exercise whatever
   // provider config is currently saved, without needing a real input box to
   // run a command against.
-  messager.onMessage('testConnection', async () => {
-    const settings = await getSettings()
-    try {
-      await runPrompt(settings.provider, 'Reply with only the word OK')
-      return { ok: true } as const
-    } catch (err) {
-      console.error(
-        '[imp-write] testConnection failed:',
-        err instanceof Error ? err.message : err,
-      )
-      return { ok: false, error: humanizeError(err, settings.provider.mode) } as const
-    }
-  })
+  messager.onMessage('testConnection', () => commandRunner.testConnection())
 
   // Zero-cost status check for the options page: the stored Imp key is valid
   // iff GET {baseUrl}/me accepts it (requireAuth validates the key hash AND

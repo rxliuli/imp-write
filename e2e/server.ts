@@ -52,8 +52,18 @@ interface MockFailMode {
 // fixture, so this is safe.
 const mockState = {
   requests: [] as MockRequest[],
+  abortedCount: 0,
   delayMs: 0,
+  hang: false,
   failMode: null as MockFailMode | null,
+  hangReleaseFns: new Set<() => void>(),
+}
+
+function releaseHangingRequests(): void {
+  for (const release of mockState.hangReleaseFns) {
+    release()
+  }
+  mockState.hangReleaseFns.clear()
 }
 
 // Bodies mirroring the real imp-credits service's response shape for the
@@ -91,21 +101,83 @@ async function respondMock(
 ): Promise<Response> {
   const data = (await c.req.json()) as any
   mockState.requests.push({ body: data, receivedAt: Date.now() })
-  // Lets tests hold the response open long enough to switch tabs (or do
-  // anything else async) before the write-back races against it — see
-  // `/mock/delay`.
-  if (mockState.delayMs > 0) {
-    await new Promise((resolve) => setTimeout(resolve, mockState.delayMs))
+
+  const signal = c.req.raw.signal
+  let countedAbort = false
+  const recordAbort = () => {
+    if (countedAbort) return
+    countedAbort = true
+    mockState.abortedCount += 1
   }
-  // Programmable failure mode — see `/mock/fail`. Checked after the delay
-  // (matching a real provider: a slow error still takes time to arrive) and
-  // before the success path so a test can force every subsequent call to
-  // fail without having to fake a different endpoint.
-  if (mockState.failMode) {
-    const { status, body } = mockState.failMode
-    return c.json(body, status as ContentfulStatusCode)
+  if (signal.aborted) {
+    recordAbort()
+    return c.body(null, 499 as ContentfulStatusCode)
   }
-  return c.json(success(data))
+  signal.addEventListener('abort', recordAbort, { once: true })
+
+  try {
+    // Lets tests hold a request open indefinitely until the client aborts it
+    // (or the test server stops / resets) — see `/mock/hang`.
+    if (mockState.hang) {
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          signal.removeEventListener('abort', onAbort)
+          mockState.hangReleaseFns.delete(done)
+          resolve()
+        }
+        const onAbort = () => {
+          recordAbort()
+          done()
+        }
+        if (signal.aborted) {
+          onAbort()
+          return
+        }
+        mockState.hangReleaseFns.add(done)
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+      if (signal.aborted) {
+        return c.body(null, 499 as ContentfulStatusCode)
+      }
+    }
+
+    // Lets tests hold the response open long enough to switch tabs (or do
+    // anything else async) before the write-back races against it — see
+    // `/mock/delay`. Aborts wake the wait immediately so tests don't linger.
+    if (mockState.delayMs > 0) {
+      await new Promise<void>((resolve) => {
+        const onAbort = () => {
+          clearTimeout(timer)
+          recordAbort()
+          resolve()
+        }
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', onAbort)
+          resolve()
+        }, mockState.delayMs)
+        if (signal.aborted) {
+          onAbort()
+          return
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+      if (signal.aborted) {
+        return c.body(null, 499 as ContentfulStatusCode)
+      }
+    }
+
+    // Programmable failure mode — see `/mock/fail`. Checked after the delay
+    // (matching a real provider: a slow error still takes time to arrive) and
+    // before the success path so a test can force every subsequent call to
+    // fail without having to fake a different endpoint.
+    if (mockState.failMode) {
+      const { status, body } = mockState.failMode
+      return c.json(body, status as ContentfulStatusCode)
+    }
+    return c.json(success(data))
+  } finally {
+    signal.removeEventListener('abort', recordAbort)
+  }
 }
 
 // Mirrors the one OpenAI-compatible endpoint lib/ai-client.ts calls for
@@ -153,14 +225,32 @@ app.post('/mock/delay', async (c) => {
   return c.json({ ok: true })
 })
 
-// Lets tests assert "no second request happened" after an undo/Esc, without
-// having to plumb a spy through the extension itself.
+// Holds every subsequent request open indefinitely until aborted by the client
+// or released via `/mock/hang` `{ hang: false }` / `/mock/reset`.
+app.post('/mock/hang', async (c) => {
+  const { hang } = await c.req.json()
+  mockState.hang = !!hang
+  if (!mockState.hang) {
+    releaseHangingRequests()
+  }
+  return c.json({ ok: true })
+})
+
+// Lets tests assert "no second request happened" after an undo/Esc, and
+// verify the server observed client HTTP aborts on timeout/cancel.
 app.get('/mock/requests', (c) =>
-  c.json({ count: mockState.requests.length, requests: mockState.requests }),
+  c.json({
+    count: mockState.requests.length,
+    abortedCount: mockState.abortedCount,
+    requests: mockState.requests,
+  }),
 )
 app.post('/mock/reset', (c) => {
   mockState.requests = []
+  mockState.abortedCount = 0
   mockState.failMode = null
+  mockState.hang = false
+  releaseHangingRequests()
   return c.json({ ok: true })
 })
 
@@ -176,8 +266,11 @@ export function createTestServer(): { start(): Promise<string>; stop(): Promise<
   return {
     async start() {
       mockState.requests = []
+      mockState.abortedCount = 0
       mockState.delayMs = 0
+      mockState.hang = false
       mockState.failMode = null
+      releaseHangingRequests()
       return new Promise<string>((resolve) => {
         server = serve({ fetch: app.fetch, port: 0, hostname: '127.0.0.1' }, (info) => {
           resolve(`http://127.0.0.1:${info.port}`)
@@ -185,7 +278,13 @@ export function createTestServer(): { start(): Promise<string>; stop(): Promise<
       })
     },
     async stop() {
-      if (server) server.close()
+      releaseHangingRequests()
+      if (server) {
+        if ('closeAllConnections' in server && typeof server.closeAllConnections === 'function') {
+          server.closeAllConnections()
+        }
+        server.close()
+      }
     },
   }
 }

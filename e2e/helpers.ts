@@ -42,6 +42,7 @@ export async function configureMockProvider(
     // at once — see lib/settings.ts's `ProviderSettings`) — used by
     // error-paths.spec.ts's imp-mode 402/401 scenarios.
     mode?: 'byok' | 'imp'
+    timeout?: number
   } = {},
 ) {
   const sw = await getServiceWorker(context)
@@ -71,6 +72,7 @@ export async function configureMockProvider(
     commands: overrides.commands ?? BUILTIN_COMMANDS,
     commandsSeeded: true,
     shortcuts: overrides.shortcuts ?? {},
+    ...(overrides.timeout !== undefined ? { timeout: overrides.timeout } : {}),
   }
 
   for (let attempt = 0; attempt < 10; attempt++) {
@@ -110,9 +112,25 @@ export async function configureMockProvider(
 
 export async function getMockRequests(
   baseURL: string,
-): Promise<{ count: number; requests: { body: any; receivedAt: number }[] }> {
+): Promise<{
+  count: number
+  abortedCount: number
+  requests: { body: any; receivedAt: number }[]
+}> {
   const res = await fetch(`${baseURL}/mock/requests`)
   return res.json()
+}
+
+/**
+ * Holds every subsequent mock request open indefinitely until aborted by the
+ * client or released via `setMockHang(baseURL, false)` / `resetMock(baseURL)`.
+ */
+export async function setMockHang(baseURL: string, hang: boolean): Promise<void> {
+  await fetch(`${baseURL}/mock/hang`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hang }),
+  })
 }
 
 /**

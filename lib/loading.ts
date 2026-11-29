@@ -1,6 +1,7 @@
 // @ts-nocheck
 import { addDocumentStyle, removeDocumentStyle } from './addStyle'
 import { getCaretOffset } from './caret'
+import { hideHint } from './hint'
 
 export class InputLoader {
   constructor() {
@@ -82,8 +83,9 @@ export class InputLoader {
   }
 
   show(element, options = {}) {
-    // 移除已存在的 loader
+    // 移除已存在的 loader 和过期提示
     this.hide()
+    hideHint()
 
     // 检查是否是可编辑元素
     if (!this.isEditableElement(element)) {

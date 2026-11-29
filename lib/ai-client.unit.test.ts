@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { ApiError, humanizeError, runPrompt } from './ai-client'
+import { ApiError, humanizeError, runPrompt, withAbortSignal } from './ai-client'
 import type { ProviderSettings } from './settings'
 
 function byokProvider(apiKey: string): ProviderSettings {
@@ -125,6 +125,42 @@ describe('runPrompt (byok mode)', () => {
     ).rejects.toThrow('Unexpected response shape')
     expect(fetchFn).toHaveBeenCalledTimes(1)
   })
+
+  it('forwards AbortSignal to fetch (both options object and positional arg)', async () => {
+    const controller = new AbortController()
+    const fetchFn = vi.fn().mockResolvedValue(okResponse('ok'))
+    await runPrompt(byokProvider('key-a'), 'p', {
+      fetchFn,
+      signal: controller.signal,
+    })
+    expect(fetchFn.mock.calls[0]![1]).toMatchObject({
+      signal: controller.signal,
+    })
+
+    const controller2 = new AbortController()
+    await runPrompt(byokProvider('key-a'), 'p', fetchFn, controller2.signal)
+    expect(fetchFn.mock.calls[1]![1]).toMatchObject({
+      signal: controller2.signal,
+    })
+  })
+
+  it('rejects when the passed AbortSignal aborts the BYOK fetch', async () => {
+    const controller = new AbortController()
+    const fetchFn = vi.fn((_url: unknown, init?: RequestInit) => {
+      return new Promise((_, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('The operation was aborted.', 'AbortError'))
+        })
+      })
+    }) as unknown as typeof fetch
+
+    const promise = runPrompt(byokProvider('key-a'), 'p', {
+      fetchFn,
+      signal: controller.signal,
+    })
+    controller.abort()
+    await expect(promise).rejects.toMatchObject({ name: 'AbortError' })
+  })
 })
 
 describe('runPrompt (per-provider request interceptors)', () => {
@@ -184,6 +220,72 @@ describe('runPrompt (imp mode)', () => {
       'Connect your Imp account in the extension settings',
     )
     expect(fetchFn).not.toHaveBeenCalled()
+  })
+
+  it('injects AbortSignal into the wrapped fetchFn passed to rewrite()', async () => {
+    const controller = new AbortController()
+    const fetchFn = vi.fn().mockResolvedValue(okRewriteResponse('done'))
+    const result = await runPrompt(impProvider('imp_abc'), 'p', {
+      fetchFn,
+      signal: controller.signal,
+    })
+    expect(result).toBe('done')
+    expect(fetchFn).toHaveBeenCalledWith(
+      'https://imp.example.com/v1/rewrite',
+      expect.objectContaining({
+        method: 'POST',
+        signal: controller.signal,
+      }),
+    )
+  })
+
+  it('rejects when the passed AbortSignal aborts the Imp Credits rewrite call', async () => {
+    const controller = new AbortController()
+    const fetchFn = vi.fn((_url: unknown, init?: RequestInit) => {
+      return new Promise((_, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('The operation was aborted.', 'AbortError'))
+        })
+      })
+    }) as unknown as typeof fetch
+
+    const promise = runPrompt(impProvider('imp_abc'), 'p', {
+      fetchFn,
+      signal: controller.signal,
+    })
+    controller.abort()
+    await expect(promise).rejects.toMatchObject({ name: 'AbortError' })
+  })
+})
+
+describe('withAbortSignal', () => {
+  it('returns baseFetch unchanged when signal is undefined', () => {
+    const baseFetch = vi.fn() as unknown as typeof fetch
+    expect(withAbortSignal(baseFetch, undefined)).toBe(baseFetch)
+  })
+
+  it('combines init.signal and injected signal via AbortSignal.any', async () => {
+    const outer = new AbortController()
+    const inner = new AbortController()
+    let seenSignal: AbortSignal | null | undefined
+    const baseFetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      seenSignal = init?.signal
+      return okRewriteResponse('ok') as unknown as Response
+    }) as unknown as typeof fetch
+
+    const wrapped = withAbortSignal(baseFetch, outer.signal)
+    await wrapped('https://imp.example.com/v1/rewrite', {
+      method: 'POST',
+      signal: inner.signal,
+    })
+
+    expect(seenSignal).toBeDefined()
+    expect(seenSignal).not.toBe(outer.signal)
+    expect(seenSignal).not.toBe(inner.signal)
+    expect(seenSignal?.aborted).toBe(false)
+
+    outer.abort()
+    expect(seenSignal?.aborted).toBe(true)
   })
 })
 

@@ -3,9 +3,13 @@ import { fakeBrowser } from 'wxt/testing/fake-browser'
 import { BUILTIN_COMMANDS } from './commands'
 import {
   DEFAULT_SETTINGS,
+  DEFAULT_TIMEOUT_SECONDS,
+  MAX_TIMEOUT_SECONDS,
+  MIN_TIMEOUT_SECONDS,
   deepMergeSettingsPatch,
   getSettings,
   mergeSettings,
+  resolveTimeoutMs,
   saveSettings,
 } from './settings'
 
@@ -407,5 +411,72 @@ describe('built-in command seeding (commandsSeeded)', () => {
     const settings = await getSettings()
     expect(settings.commands).toEqual(withoutFix)
     expect(settings.commands.some((c) => c.name === 'fix')).toBe(false)
+  })
+})
+
+describe('timeout setting and resolveTimeoutMs', () => {
+  beforeEach(() => {
+    fakeBrowser.reset()
+  })
+
+  it('exports the expected timeout bounds and default', () => {
+    expect(DEFAULT_TIMEOUT_SECONDS).toBe(5)
+    expect(MIN_TIMEOUT_SECONDS).toBe(1)
+    expect(MAX_TIMEOUT_SECONDS).toBe(60)
+  })
+
+  it('falls back to 5000ms for undefined, non-finite, zero, and negative inputs', () => {
+    expect(resolveTimeoutMs()).toBe(5000)
+    expect(resolveTimeoutMs(undefined)).toBe(5000)
+    expect(resolveTimeoutMs(Number.NaN)).toBe(5000)
+    expect(resolveTimeoutMs(Number.POSITIVE_INFINITY)).toBe(5000)
+    expect(resolveTimeoutMs(Number.NEGATIVE_INFINITY)).toBe(5000)
+    expect(resolveTimeoutMs(0)).toBe(5000)
+    expect(resolveTimeoutMs(-5)).toBe(5000)
+  })
+
+  it('clamps positive values to [1, 60] seconds and returns milliseconds', () => {
+    expect(resolveTimeoutMs(0.2)).toBe(1000)
+    expect(resolveTimeoutMs(1)).toBe(1000)
+    expect(resolveTimeoutMs(5)).toBe(5000)
+    expect(resolveTimeoutMs(15)).toBe(15000)
+    expect(resolveTimeoutMs(2.5)).toBe(2500)
+    expect(resolveTimeoutMs(60)).toBe(60000)
+    expect(resolveTimeoutMs(120)).toBe(60000)
+  })
+
+  it('normalizes invalid or out-of-range timeout values in mergeSettings', () => {
+    expect(mergeSettings({ timeout: 15 }).timeout).toBe(15)
+    expect(mergeSettings({ timeout: 0.2 }).timeout).toBe(1)
+    expect(mergeSettings({ timeout: 999 }).timeout).toBe(60)
+    expect(mergeSettings({ timeout: 0 }).timeout).toBeUndefined()
+    expect(mergeSettings({ timeout: -3 }).timeout).toBeUndefined()
+    expect(mergeSettings({ timeout: Number.NaN }).timeout).toBeUndefined()
+    expect(mergeSettings({ timeout: '10' as any }).timeout).toBeUndefined()
+  })
+
+  it('persists a numeric timeout and preserves it across unrelated patches', async () => {
+    const saved = await saveSettings({ timeout: 15 })
+    expect(saved.timeout).toBe(15)
+    expect((await getSettings()).timeout).toBe(15)
+
+    await saveSettings({ commands: [{ name: 'custom', prompt: '{{text}}' }] })
+    expect((await getSettings()).timeout).toBe(15)
+  })
+
+  it('clears timeout cleanly across reloads when saved as undefined', async () => {
+    await saveSettings({ timeout: 20 })
+    expect((await getSettings()).timeout).toBe(20)
+
+    const cleared = await saveSettings({ timeout: undefined })
+    expect(cleared.timeout).toBeUndefined()
+    expect(cleared).not.toHaveProperty('timeout')
+
+    const reloaded = await getSettings()
+    expect(reloaded.timeout).toBeUndefined()
+    expect(reloaded).not.toHaveProperty('timeout')
+
+    const stored = await fakeBrowser.storage.local.get('settings')
+    expect(stored.settings).not.toHaveProperty('timeout')
   })
 })

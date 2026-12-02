@@ -181,35 +181,31 @@ export interface SpaceGestureInputEvent {
 export interface SpaceGestureMatch {
   /** The next state to carry into the following call. */
   state: SpaceGestureState
-  /** True exactly once, the instant `tapCount` reaches `SPACE_GESTURE_TARGET_COUNT` — `state` is already reset back to a fresh run at that point, so the caller doesn't need to reset anything itself. */
+  /** True exactly once when `tapCount` transitions across `SPACE_GESTURE_TARGET_COUNT`. Subsequent same-rhythm trailing spaces (4th, 5th, 6th, ...) keep extending `state.tapCount`/`state.residueLen` with `fire: false` so holding or over-tapping Space never re-fires the menu or corrupts residue accounting. */
   fire: boolean
   /**
    * How many trailing residue characters this event's run has deposited so
-   * far — the same value `state.residueLen` would hold, *except* the
-   * instant `fire` is `true`, where `state` is already reset back to
-   * `INITIAL_SPACE_GESTURE_STATE` (so `state.residueLen` reads back `0`)
-   * but the caller still needs to know exactly how much residue to seed
-   * `GestureMenuResidueState` with — see content.ts's
-   * `showCommandMenuForGesture`. Redundant with (but always equal to)
-   * `state.residueLen` whenever `fire` is `false`.
+   * far — always equal to `state.residueLen` (including when `fire` is
+   * `true` and as subsequent same-rhythm trailing spaces continue arriving).
    */
   residueLen: number
 }
 
-/** A state update that only ever advances `tapCount`, checking whether it just reached the trigger threshold. Shared by every branch below that increments `tapCount`. */
+/** A state update that only ever advances `tapCount`, firing once on the transition into `SPACE_GESTURE_TARGET_COUNT`. Shared by every branch below that advances a run. */
 function advance(
   element: HTMLElement,
+  prevTapCount: number,
   tapCount: number,
   residueLen: number,
   now: number,
   justSubstitutedAt: number | null = null,
 ): SpaceGestureMatch {
-  if (tapCount >= SPACE_GESTURE_TARGET_COUNT) {
-    return { state: INITIAL_SPACE_GESTURE_STATE, fire: true, residueLen }
-  }
+  const fire =
+    prevTapCount < SPACE_GESTURE_TARGET_COUNT &&
+    tapCount >= SPACE_GESTURE_TARGET_COUNT
   return {
     state: { element, tapCount, residueLen, lastTime: now, justSubstitutedAt, pendingDelete: false },
-    fire: false,
+    fire,
     residueLen,
   }
 }
@@ -289,7 +285,7 @@ export function reduceSpaceGesture(
       event.data !== null &&
       PERIOD_CHAR_RE.test(event.data)
     ) {
-      return advance(element, state.tapCount + 1, state.residueLen + event.data.length, now)
+      return advance(element, state.tapCount, state.tapCount + 1, state.residueLen + event.data.length, now)
     }
     // Anything else — including the window simply elapsing — means the
     // delete wasn't R3's first half after all; it was a genuine deletion,
@@ -309,7 +305,7 @@ export function reduceSpaceGesture(
       // second DOM event of the *same* physical keystroke the substitution
       // below already counted once. Advancing it again would let two iOS
       // English taps alone reach the trigger threshold of three.
-      return advance(element, state.tapCount, state.residueLen + 1, now)
+      return advance(element, state.tapCount, state.tapCount, state.residueLen + 1, now)
     }
     // Not a matching trailing space (or the window elapsed): this was a
     // standalone substitution after all (the macOS shape doesn't have a
@@ -323,9 +319,11 @@ export function reduceSpaceGesture(
   const continuesRun = state.element === element && now - state.lastTime <= SPACE_GESTURE_MAX_GAP_MS
 
   // --- A deletion: either the first half of an R3 candidate, or a genuine
-  // backspace that disarms outright.
+  // backspace that disarms outright. Once the run has already fired
+  // (`tapCount >= SPACE_GESTURE_TARGET_COUNT`), deletions always disarm
+  // outright rather than entering R3 `pendingDelete`.
   if (event.inputType === 'deleteContentBackward') {
-    if (continuesRun && state.tapCount >= 1) {
+    if (continuesRun && state.tapCount >= 1 && state.tapCount < SPACE_GESTURE_TARGET_COUNT) {
       // Hold off on disarming — the very next event might complete R3.
       // `lastTime` becomes *this* delete's own timestamp, which the
       // `pendingDelete` branch above measures its own follow-up window
@@ -349,23 +347,24 @@ export function reduceSpaceGesture(
   // --- R1 (macOS) / R2's first half (iOS English): a substitution
   // replacing the previous trailing space with a period-like run, in a
   // single `insertText` (R1) or `insertReplacementText` (R2) event. Only
-  // even considered once a real space has already armed this run
-  // (`tapCount >= 1`) and within the ordinary rhythm window — a lone
-  // period the user typed on purpose (nothing armed yet) must never start
-  // counting toward the gesture.
-  if (continuesRun && state.tapCount >= 1) {
+  // considered while a run is actively building (`1 <= tapCount < target`)
+  // and within the ordinary rhythm window — once the gesture has already
+  // fired, only plain trailing spaces extend the cooldown (matching
+  // `shouldAbsorbGestureMenuInput`).
+  if (continuesRun && state.tapCount >= 1 && state.tapCount < SPACE_GESTURE_TARGET_COUNT) {
     if (
       event.inputType === 'insertText' &&
       event.data !== null &&
       PERIOD_WITH_OPTIONAL_SPACE_RE.test(event.data)
     ) {
-      return advance(element, state.tapCount + 1, state.residueLen - 1 + event.data.length, now)
+      return advance(element, state.tapCount, state.tapCount + 1, state.residueLen - 1 + event.data.length, now)
     }
     if (event.inputType === 'insertReplacementText') {
       const replacementText = event.dataTransfer?.getData('text/plain') ?? ''
       if (PERIOD_CHAR_RE.test(replacementText)) {
         return advance(
           element,
+          state.tapCount,
           state.tapCount + 1,
           state.residueLen - 1 + replacementText.length,
           now,
@@ -384,9 +383,10 @@ export function reduceSpaceGesture(
   if (event.inputType !== 'insertText' || event.data === null || !SPACE_CHAR_RE.test(event.data)) {
     return RESET
   }
-  const tapCount = (continuesRun ? state.tapCount : 0) + 1
+  const prevTapCount = continuesRun ? state.tapCount : 0
+  const tapCount = prevTapCount + 1
   const residueLen = (continuesRun ? state.residueLen : 0) + 1
-  return advance(element, tapCount, residueLen, now)
+  return advance(element, prevTapCount, tapCount, residueLen, now)
 }
 
 /**

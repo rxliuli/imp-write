@@ -692,6 +692,42 @@ describe('CommandMenu', () => {
       absorbingMenu.destroy()
     }
   })
+
+  it('calls onDismiss on user dismissal (Escape / outside pointerdown / target beforeinput) but not on item click or destroy()', () => {
+    const onDismiss = vi.fn()
+    const dismissMenu = new CommandMenu({ onSelect, onOpenSettings, onDismiss })
+    try {
+      dismissMenu.show(target, commands)
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      expect(onDismiss).toHaveBeenCalledTimes(1)
+
+      dismissMenu.show(target, commands)
+      document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
+      expect(onDismiss).toHaveBeenCalledTimes(2)
+
+      dismissMenu.show(target, commands)
+      target.dispatchEvent(
+        new InputEvent('beforeinput', { inputType: 'insertText', data: 'x', bubbles: true }),
+      )
+      expect(onDismiss).toHaveBeenCalledTimes(3)
+
+      // Programmatic destroy() must NOT fire onDismiss
+      dismissMenu.show(target, commands)
+      dismissMenu.destroy()
+      expect(onDismiss).toHaveBeenCalledTimes(3)
+
+      // Picking a command must NOT fire onDismiss
+      dismissMenu.show(target, commands)
+      const item = getMenuHost()!.shadowRoot!.querySelector<HTMLButtonElement>(
+        '.imp-write-menu-item',
+      )!
+      item.click()
+      expect(onDismiss).toHaveBeenCalledTimes(3)
+      expect(onSelect).toHaveBeenCalledTimes(1)
+    } finally {
+      dismissMenu.destroy()
+    }
+  })
 })
 
 describe('showNoTargetToast / hideNoTargetToast', () => {

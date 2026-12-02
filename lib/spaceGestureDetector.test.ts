@@ -74,9 +74,16 @@ describe('reduceSpaceGesture', () => {
     result = reduceSpaceGesture(state, input, spaceInputEvent(), now + 100)
     expect(result.fire).toBe(true)
     expect(result.residueLen).toBe(3)
-    // Reset back to a fresh run once fired, so the caller never needs to
-    // reset anything itself.
-    expect(result.state).toEqual(INITIAL_SPACE_GESTURE_STATE)
+    // Stays in cooldown (`tapCount: 3`) rather than resetting to 0, so a 4th,
+    // 5th, 6th same-rhythm space never starts a new run or re-fires the menu.
+    expect(result.state).toEqual({
+      element: input,
+      tapCount: 3,
+      residueLen: 3,
+      lastTime: now + 100,
+      justSubstitutedAt: null,
+      pendingDelete: false,
+    })
   })
 
   // Regression for the Safari/macOS CJK input case: some keyboards (and
@@ -101,7 +108,26 @@ describe('reduceSpaceGesture', () => {
     }
   })
 
-  it('a 4th space keystroke right after firing starts a brand new run rather than re-firing immediately', () => {
+  it('a 4th, 5th, 6th+ same-rhythm space after firing keeps extending cooldown without re-firing', () => {
+    let state = INITIAL_SPACE_GESTURE_STATE
+    const now = 1_000
+    for (let i = 0; i < SPACE_GESTURE_TARGET_COUNT; i++) {
+      const res = reduceSpaceGesture(state, input, spaceInputEvent(), now + i * 50)
+      expect(res.fire).toBe(i === SPACE_GESTURE_TARGET_COUNT - 1)
+      state = res.state
+    }
+    // 4th, 5th, 6th, 7th consecutive spaces within SPACE_GESTURE_MAX_GAP_MS
+    for (let extra = 1; extra <= 4; extra++) {
+      const t = now + (SPACE_GESTURE_TARGET_COUNT - 1 + extra) * 50
+      const res = reduceSpaceGesture(state, input, spaceInputEvent(), t)
+      expect(res.fire).toBe(false)
+      expect(res.state.tapCount).toBe(SPACE_GESTURE_TARGET_COUNT + extra)
+      expect(res.residueLen).toBe(SPACE_GESTURE_TARGET_COUNT + extra)
+      state = res.state
+    }
+  })
+
+  it('a space after pausing longer than SPACE_GESTURE_MAX_GAP_MS starts a brand new run', () => {
     let state = INITIAL_SPACE_GESTURE_STATE
     const now = 1_000
     for (let i = 0; i < SPACE_GESTURE_TARGET_COUNT; i++) {
@@ -111,6 +137,22 @@ describe('reduceSpaceGesture', () => {
     expect(fourth.fire).toBe(false)
     expect(fourth.state.tapCount).toBe(1)
     expect(fourth.state.residueLen).toBe(1)
+  })
+
+  it('a deletion or non-space right after firing resets outright instead of entering R3 pendingDelete', () => {
+    let state = INITIAL_SPACE_GESTURE_STATE
+    const now = 1_000
+    for (let i = 0; i < SPACE_GESTURE_TARGET_COUNT; i++) {
+      state = reduceSpaceGesture(state, input, spaceInputEvent(), now + i * 10).state
+    }
+    const deleted = reduceSpaceGesture(
+      state,
+      input,
+      spaceInputEvent({ inputType: 'deleteContentBackward', data: null }),
+      now + 30,
+    )
+    expect(deleted.fire).toBe(false)
+    expect(deleted.state).toEqual(INITIAL_SPACE_GESTURE_STATE)
   })
 
   it('resets the run when a non-space character is typed in between', () => {

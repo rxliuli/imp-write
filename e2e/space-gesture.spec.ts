@@ -367,6 +367,59 @@ test('several extra same-rhythm space taps in a row are all absorbed', async ({
   expect(content).not.toMatch(/ $/)
 })
 
+test('pressing 4 to 6 consecutive spaces in a single rapid burst does not close, re-fire, or leak trailing spaces', async ({
+  context,
+  baseURL,
+}) => {
+  await configureMockProvider(context, baseURL)
+  await enableSpaceGestureForTest(context)
+  const page = await context.newPage()
+  await page.goto(baseURL)
+
+  const ta = page.locator('#ta')
+  await ta.click()
+  await ta.pressSequentially('hello world', { delay: 20 })
+  // Press 6 consecutive spaces straight through without waiting for the menu
+  // to open between the 3rd and 4th space (covers both the async-show race on
+  // the 4th space and the 6th-space re-trigger bug).
+  await ta.pressSequentially('      ', { delay: 20 })
+
+  await expect(page.locator(MENU_HOST)).toBeVisible()
+  expect(await ta.inputValue()).toBe('hello world      ')
+
+  await page.locator(FIX_BUTTON).click()
+  await expect.poll(() => ta.inputValue(), { timeout: 5000 }).toContain('[MOCK]')
+
+  const { count, requests } = await getMockRequests(baseURL)
+  expect(count).toBe(1)
+  const content: string = requests[0]!.body.messages[0].content
+  expect(content.endsWith('hello world')).toBe(true)
+  expect(content).not.toMatch(/ $/)
+})
+
+test('dismissing the gesture menu with Escape resets state so 3 spaces immediately reopens it', async ({
+  context,
+  baseURL,
+}) => {
+  await configureMockProvider(context, baseURL)
+  await enableSpaceGestureForTest(context)
+  const page = await context.newPage()
+  await page.goto(baseURL)
+
+  const ta = page.locator('#ta')
+  await ta.click()
+  await ta.pressSequentially('hello world', { delay: 20 })
+  await ta.pressSequentially('   ', { delay: 20 })
+  await expect(page.locator(MENU_HOST)).toBeVisible()
+
+  await page.keyboard.press('Escape')
+  await expect(page.locator(MENU_HOST)).toBeHidden()
+
+  // Immediately press 3 spaces again (well within 600ms) -> menu reopens.
+  await ta.pressSequentially('   ', { delay: 20 })
+  await expect(page.locator(MENU_HOST)).toBeVisible()
+})
+
 // The three-tap gesture is un-gated now (works on desktop & mobile alike) —
 // deliberately does *not* call `enableSpaceGestureForTest`, proving three
 // real spaces summon the command menu on plain desktop with no platform

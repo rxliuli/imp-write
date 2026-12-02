@@ -341,6 +341,12 @@ export interface CommandMenuCallbacks {
    * here.
    */
   onTargetInput?: (event: Event) => boolean
+  /**
+   * Fired when the menu is dismissed without picking a command or Settings
+   * (outside pointerdown, Escape, window scroll/resize, or a non-absorbed
+   * target `beforeinput`). Not fired by programmatic `destroy()` calls.
+   */
+  onDismiss?: () => void
 }
 
 /**
@@ -425,7 +431,7 @@ export class CommandMenu {
     this.outsideClickHandler = (e: Event) => {
       const path = e.composedPath()
       if (path.includes(host)) return
-      this.destroy()
+      this.dismiss()
     }
     document.addEventListener('pointerdown', this.outsideClickHandler, true)
 
@@ -437,7 +443,7 @@ export class CommandMenu {
       // (e.g. a site's own Esc shortcut) still sees an event we've already
       // acted on.
       e.stopImmediatePropagation()
-      this.destroy()
+      this.dismiss()
     }
     document.addEventListener('keydown', this.keydownHandler, true)
 
@@ -449,7 +455,7 @@ export class CommandMenu {
     // whether the scroll originated somewhere inside `host`.
     this.dismissHandler = (e: Event) => {
       if (e.composedPath().includes(host)) return
-      this.destroy()
+      this.dismiss()
     }
     window.addEventListener('scroll', this.dismissHandler, true)
     window.addEventListener('resize', this.dismissHandler)
@@ -472,9 +478,14 @@ export class CommandMenu {
     // closing when the callback isn't provided, or doesn't exist at all.
     this.targetInputHandler = (e: Event) => {
       const shouldClose = this.callbacks.onTargetInput?.(e) ?? true
-      if (shouldClose) this.destroy()
+      if (shouldClose) this.dismiss()
     }
     target.addEventListener('beforeinput', this.targetInputHandler)
+  }
+
+  private dismiss(): void {
+    this.destroy()
+    this.callbacks.onDismiss?.()
   }
 
   /** Removes the menu (if any) and its listeners. Safe to call when already closed. */

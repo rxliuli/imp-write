@@ -26,6 +26,7 @@ import {
   INITIAL_SPACE_GESTURE_STATE,
   reduceSpaceGesture,
   shouldAbsorbGestureMenuInput,
+  SPACE_GESTURE_TARGET_COUNT,
   stripTrailingGestureResidue,
   type GestureMenuResidueState,
   type SpaceGestureState,
@@ -148,6 +149,8 @@ export default defineContentScript({
     // content.ts-level concern the presentation-only `CommandMenu` class
     // stays unaware of (see its `onTargetInput` callback's doc comment).
     let gestureMenuResidue: GestureMenuResidueState | null = null
+    let spaceGestureState: SpaceGestureState = INITIAL_SPACE_GESTURE_STATE
+    let gestureShowSeq = 0
 
     const commandMenu = new CommandMenu({
       onSelect: (element, command) => {
@@ -175,6 +178,7 @@ export default defineContentScript({
 
         const residue = gestureMenuResidue
         gestureMenuResidue = null
+        spaceGestureState = INITIAL_SPACE_GESTURE_STATE
         if (!residue) {
           void executeOnEditTarget(element, command)
           return
@@ -204,7 +208,13 @@ export default defineContentScript({
         void executeCommand(element, command, text, 'all')
       },
       onOpenSettings: () => {
+        gestureMenuResidue = null
+        spaceGestureState = INITIAL_SPACE_GESTURE_STATE
         void messager.sendMessage('openOptionsPage')
+      },
+      onDismiss: () => {
+        gestureMenuResidue = null
+        spaceGestureState = INITIAL_SPACE_GESTURE_STATE
       },
       onTargetInput: (event) => {
         // Icon-tap-triggered menu (or no gesture bookkeeping for some
@@ -425,8 +435,7 @@ export default defineContentScript({
      */
     async function showCommandMenuForGesture(
       element: HTMLElement,
-      gestureTime: number,
-      residueLen: number,
+      seq: number,
     ) {
       // Trigger precondition: the field must have some non-whitespace
       // content — the same empty-text guard `executeOnEditTarget` already
@@ -444,27 +453,29 @@ export default defineContentScript({
         getSortedCommands(settings.commands),
         isMobilePlatform(),
       ])
-      // The element may have been removed/blurred while the above awaits
-      // were in flight (rare, but the same defense-in-depth other
-      // async-then-act paths in this file apply — see e.g. `onSelect`'s
-      // `element.isConnected` check).
-      if (!element.isConnected) return
+      // The element may have been removed/blurred, or the user may have
+      // resumed non-space typing / deleted / switched fields while the above
+      // awaits were in flight — bail out instead of popping a stale menu.
+      if (
+        !element.isConnected ||
+        seq !== gestureShowSeq ||
+        spaceGestureState.element !== element ||
+        spaceGestureState.tapCount < SPACE_GESTURE_TARGET_COUNT
+      ) {
+        return
+      }
 
       commandMenu.destroy()
       cancelEmptyStateToast()
       hideNoTargetToast()
-      // Seeds the "same-rhythm extra tap" absorption window (see
-      // `onTargetInput` above) from `gestureTime` (the actual 3rd
-      // keystroke's own timestamp, captured synchronously in the `input`
-      // listener below, not a later timestamp taken after the awaits
-      // above — using a later time here would make the window measurably,
-      // if only slightly, more lenient than the gesture's own rhythm
-      // requirement) and `residueLen` (`reduceSpaceGesture`'s own
-      // `SpaceGestureMatch.residueLen` — see its doc comment for why that,
-      // not `SPACE_GESTURE_TARGET_COUNT`, is the correct seed: an R1/R2/R3
-      // autocorrect substitution can make the field's actual trailing
-      // residue longer, or shaped differently, than 3 plain spaces).
-      gestureMenuResidue = { residueLen, lastTime: gestureTime }
+      // Seed from the *live* `spaceGestureState` rather than a pre-await
+      // snapshot so any same-rhythm 4th/5th space taps that landed while
+      // `getSortedCommands`/`isMobilePlatform` were resolving are included
+      // in `residueLen` and `lastTime` instead of being dropped.
+      gestureMenuResidue = {
+        residueLen: spaceGestureState.residueLen,
+        lastTime: spaceGestureState.lastTime,
+      }
       commandMenu.show(element, sorted, { anchorMode: isMobile ? 'element' : 'caret' })
     }
 
@@ -487,7 +498,6 @@ export default defineContentScript({
       // calls `preventDefault`/`stopPropagation` on an `input` event — so
       // the idle-token trigger's own behavior is completely unaffected by
       // this listener also observing the same events.
-      let spaceGestureState: SpaceGestureState = INITIAL_SPACE_GESTURE_STATE
       document.addEventListener(
         'input',
         (e) => {
@@ -502,7 +512,21 @@ export default defineContentScript({
           const result = reduceSpaceGesture(spaceGestureState, element, e, now)
           spaceGestureState = result.state
           if (result.fire && element) {
-            void showCommandMenuForGesture(element, now, result.residueLen)
+            void showCommandMenuForGesture(element, ++gestureShowSeq)
+          } else if (
+            gestureMenuResidue &&
+            commandMenu.isOpen &&
+            element &&
+            spaceGestureState.element === element &&
+            spaceGestureState.tapCount >= SPACE_GESTURE_TARGET_COUNT &&
+            spaceGestureState.residueLen > gestureMenuResidue.residueLen
+          ) {
+            // Reconcile if the menu opened between a trailing space's
+            // `beforeinput` and `input` events so residueLen never drops behind.
+            gestureMenuResidue = {
+              residueLen: spaceGestureState.residueLen,
+              lastTime: Math.max(gestureMenuResidue.lastTime, spaceGestureState.lastTime),
+            }
           }
         },
         true,
@@ -690,6 +714,8 @@ export default defineContentScript({
       // `cancelEmptyStateToast` only clears a *pending* timer — it doesn't
       // touch a toast that's already rendered from a previous call, hence
       // the separate `hideNoTargetToast()`.
+      gestureShowSeq++
+      spaceGestureState = INITIAL_SPACE_GESTURE_STATE
       commandMenu.destroy()
       cancelEmptyStateToast()
       hideNoTargetToast()

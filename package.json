@@ -19,7 +19,7 @@
     "init-project": "vite-node lib/build/init.ts"
   },
   "dependencies": {
-    "@extport/sdk": "^0.0.12",
+    "@extport/sdk": "^0.0.13",
     "@rxliuli/imp-credits-sdk": "^0.0.1",
     "@tailwindcss/vite": "^4.2.4",
     "@webext-core/messaging": "^2.3.0",
